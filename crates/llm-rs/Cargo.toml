@@ -1,0 +1,22 @@
+[package]
+name = "llm-rs"
+description = "Qwen3 Q8_0 inference engine (Rust port of llm.asm phase 01)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "llm_rs"
+path = "src/lib.rs"
+
+[[bin]]
+name = "llm-rs"
+path = "src/main.rs"
+
+[dependencies]
+memmap2 = "0.9"
+
+# getauxval(AT_HWCAP) for run-time NEON detection on 32-bit ARM.
+[target.'cfg(all(target_arch = "arm", target_os = "linux"))'.dependencies]
+libc.workspace = true

@@ -26,6 +26,7 @@ GPU firmware (start_cd.elf)
 | `pios-ctl` | `pios-ctl status / mem / logs / restart / reboot / tryboot`；`ctld` 以 mTLS 對外提供同一套協定 |
 | `pios-update` | A/B 更新（rootfs + kernel）：寫入閒置 slot、firmware tryboot、引擎就緒後 commit，失敗自動回滾 |
 | `pios` | multi-call binary，以 cargo feature 選擇要編入哪些引擎 |
+| `llm-rs` | 獨立工具（不編入 `pios`）：[llm.asm](https://github.com/alesha-pro/llm.asm) phase 01 的 Rust 改寫，Qwen3 Q8_0 `.asmbin` 推論，見 [crates/llm-rs/README.md](crates/llm-rs/README.md) |
 
 所有模組在原始碼層獨立、可單獨測試；執行時合併成一個 binary，程式碼只在 page cache 中存在一份。
 

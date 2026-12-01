@@ -13,6 +13,7 @@ members = [
     "crates/pios-ctl",
     "crates/pios-update",
     "crates/pios",
+    "crates/llm-rs",
     "xtask",
 ]
 default-members = ["crates/pios"]
