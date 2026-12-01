@@ -78,6 +78,7 @@ services:
       SYNC_ON_START: ${SYNC_ON_START:-0}
       REPOS: |
         spider2449/rgl spider2449-rgl
+        spider2449/samsung-j2-prime  spider2449-samsung-j2-prime
         spider2449/rust-agent-harness spider2449-rust-agent-harness
         spider2449/rnk spider2449-rnk
         spider2449/mibox spider2449-mibox
