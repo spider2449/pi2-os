@@ -9,7 +9,8 @@
 use llm_rs::engine::Engine;
 use llm_rs::f16::{f16_to_f32, f32_to_f16};
 use llm_rs::model::{Bytes, Model};
-use llm_rs::q8::{Kernel, Mode};
+use llm_rs::q8::{dequant_row, variants, Kernel, Mode, WType};
+use llm_rs::quant::quantize_row;
 use llm_rs::tokenizer::Tokenizer;
 
 const VOCAB: usize = 151_680; // must exceed the Qwen3 special token ids
@@ -66,6 +67,22 @@ fn put_q8(out: &mut Vec<u8>, w: &[f32], rows: usize, k: usize, fp16: bool) -> Ve
         }
         out.extend(q);
         out.extend(scales);
+    }
+    deq
+}
+
+/// Writes `[rows, k]` weights as `wt` rows (Q8 like the exporter, Q4 with
+/// `llm-rs-quant`'s quantiser) and returns the dequantised values.
+fn put_rows(out: &mut Vec<u8>, w: &[f32], rows: usize, k: usize, wt: WType) -> Vec<f32> {
+    if wt != WType::Q4F16 {
+        return put_q8(out, w, rows, k, wt == WType::Q8F16);
+    }
+    let mut deq = vec![0f32; rows * k];
+    let mut row = vec![0u8; wt.row_bytes(k)];
+    for r in 0..rows {
+        quantize_row(&w[r * k..(r + 1) * k], wt, &mut row);
+        dequant_row(&row, k, wt, &mut deq[r * k..(r + 1) * k]);
+        out.extend(&row);
     }
     deq
 }
@@ -153,6 +170,15 @@ fn tokenizer_blob() -> Vec<u8> {
 }
 
 fn build(fp16: bool, seed: u64) -> (Vec<u8>, Reference) {
+    let t = if fp16 { WType::Q8F16 } else { WType::Q8F32 };
+    build_typed(t, t, seed)
+}
+
+/// A model with embedding type `emb` and layer matrix type `lay` (v3 when
+/// either is Q4).
+fn build_typed(emb_t: WType, lay_t: WType, seed: u64) -> (Vec<u8>, Reference) {
+    let fp16 = emb_t.fp16_scales();
+    let v3 = emb_t == WType::Q4F16 || lay_t == WType::Q4F16;
     let mut rng = Rng(seed);
     let mut rand = |n: usize, s: f32| (0..n).map(|_| rng.f() * s).collect::<Vec<f32>>();
     let qd = HEADS * HEAD_DIM;
@@ -163,7 +189,7 @@ fn build(fp16: bool, seed: u64) -> (Vec<u8>, Reference) {
     f.extend(tokenizer_blob());
     align64(&mut f);
     let off_embed = f.len();
-    let emb = put_q8(&mut f, &rand(VOCAB * DIM, 1.0), VOCAB, DIM, fp16);
+    let emb = put_rows(&mut f, &rand(VOCAB * DIM, 1.0), VOCAB, DIM, emb_t);
     align64(&mut f);
     let off_layers = f.len();
     let mut layers = Vec::new();
@@ -183,7 +209,7 @@ fn build(fp16: bool, seed: u64) -> (Vec<u8>, Reference) {
         let mut mat = |rows, k, f: &mut Vec<u8>| {
             align64(f);
             let w = rand(rows * k, 1.0 / (k as f32).sqrt());
-            put_q8(f, &w, rows, k, fp16)
+            put_rows(f, &w, rows, k, lay_t)
         };
         let q = mat(qd, DIM, &mut f);
         let k = mat(kvd, DIM, &mut f);
@@ -205,7 +231,7 @@ fn build(fp16: bool, seed: u64) -> (Vec<u8>, Reference) {
     let mut h = Vec::new();
     h.extend(b"ASML");
     let u32s = [
-        if fp16 { 2 } else { 1 },
+        if v3 { 3 } else if fp16 { 2 } else { 1 },
         DIM as u32,
         HIDDEN as u32,
         LAYERS as u32,
@@ -220,7 +246,8 @@ fn build(fp16: bool, seed: u64) -> (Vec<u8>, Reference) {
     }
     h.extend(EPS.to_le_bytes());
     h.extend(THETA.to_le_bytes());
-    for v in [151645u32, 151643, (HT_SLOTS - 1) as u32, 1 | 2 | if fp16 { 4 } else { 0 }] {
+    let q4_flags = (if lay_t == WType::Q4F16 { 8 } else { 0 }) | (if emb_t == WType::Q4F16 { 16 } else { 0 });
+    for v in [151645u32, 151643, (HT_SLOTS - 1) as u32, 1 | 2 | if fp16 { 4 } else { 0 } | q4_flags] {
         h.extend(v.to_le_bytes());
     }
     for v in [off_tok, off_embed, off_layers, stride, off_final, size, 0] {
@@ -338,7 +365,7 @@ fn exact_mode_matches_f64_reference() {
     for fp16 in [true, false] {
         let (bytes, r) = build(fp16, 0x1234_5678 + fp16 as u64);
         let m = Model::from_bytes(Bytes::Owned(bytes)).unwrap();
-        assert_eq!(m.fp16_scales, fp16);
+        assert_eq!(m.layer_type.fp16_scales(), fp16);
         let want = reference_logits(&r, &TOKS);
         let got = run_engine(&m, &TOKS, 2, Mode::Exact, Kernel::detect());
         let max_diff = got.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0f64, f64::max);
@@ -434,5 +461,40 @@ fn rejects_bad_files() {
     let mut b = bytes.clone();
     b[88..96].copy_from_slice(&64u64.to_le_bytes()); // layer_stride too small
     assert!(load(b).unwrap().contains("layer_stride"));
+    let mut b = bytes.clone();
+    b[4] = 4; // unknown version
+    assert!(load(b).unwrap().contains("magic or version"));
     assert!(load(bytes).is_none());
+
+    // v3 must carry fp16 scales.
+    let (q4, _) = build_typed(WType::Q8F16, WType::Q4F16, 1);
+    let mut b = q4.clone();
+    b[60] &= !4;
+    assert!(load(b).unwrap().contains("v3 requires fp16"));
+    assert!(load(q4).is_none());
+}
+
+#[test]
+fn q4_models_match_f64_reference() {
+    for (emb_t, lay_t) in [(WType::Q8F16, WType::Q4F16), (WType::Q4F16, WType::Q4F16)] {
+        let (bytes, r) = build_typed(emb_t, lay_t, 4242);
+        let m = Model::from_bytes(Bytes::Owned(bytes)).unwrap();
+        assert_eq!((m.emb_type, m.layer_type), (emb_t, lay_t));
+        let want = reference_logits(&r, &TOKS);
+
+        // Exact mode: only f32 rounding separates it from the reference
+        // built on the same dequantised weights.
+        let got = run_engine(&m, &TOKS, 2, Mode::Exact, Kernel::detect());
+        let max_diff = got.iter().zip(&want).map(|(a, b)| (*a as f64 - b).abs()).fold(0f64, f64::max);
+        assert!(max_diff < 1e-3, "{emb_t:?}/{lay_t:?} exact max_diff={max_diff}");
+
+        // INT8 activations: every kernel set agrees, and stays close.
+        let base = run_engine(&m, &TOKS, 3, Mode::Int8, Kernel::scalar());
+        assert!(cosine(&base, &want) > 0.999, "{emb_t:?}/{lay_t:?} cosine {}", cosine(&base, &want));
+        for (name, kern) in variants() {
+            let got = run_engine(&m, &TOKS, 3, Mode::Int8, kern);
+            let d = got.iter().zip(&base).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+            assert!(d < 1e-3, "{name} {emb_t:?}/{lay_t:?} max_diff={d}");
+        }
+    }
 }

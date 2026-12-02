@@ -3,13 +3,21 @@
 //!
 //! Header (128 bytes, little endian):
 //! ```text
-//!   0 magic "ASML"   4 version (1 = fp32 scales, 2 = fp16 scales)
+//!   0 magic "ASML"   4 version (1 = Q8 fp32 scales, 2 = Q8 fp16 scales,
+//!                             3 = llm-rs: Q4 layers and/or embedding)
 //!   8 dim  12 hidden_dim  16 n_layers  20 n_heads  24 n_kv_heads  28 head_dim
 //!  32 vocab_size  36 max_seq_len  40 rms_eps(f32)  44 rope_theta(f32)
 //!  48 eos_1  52 eos_2  56 ht_mask  60 flags
 //!  64 off_tokenizer  72 off_embed  80 off_layers  88 layer_stride
 //!  96 off_final_norm  104 file_size  112 off_lm_head (0 = tied)
 //! ```
+//!
+//! Version 3 is written by `llm-rs-quant` only. Its layout is that of v2
+//! (fp16 scales required), with the 7 projection matrices of every layer
+//! stored as Q4 when [`FLAG_Q4_LAYERS`] is set and the tied embedding / LM
+//! head as Q4 when [`FLAG_Q4_EMBED`] is set (see [`WType`]). The original
+//! asm and older llm-rs accept only v1/v2, so they refuse a v3 file
+//! instead of misreading it.
 
 use std::fmt;
 use std::fs::File;
@@ -18,11 +26,17 @@ use std::path::Path;
 
 use memmap2::Mmap;
 
+use crate::q8::WType;
+
 pub const MAGIC: u32 = 0x4C4D_5341; // "ASML"
 pub const HEADER_BYTES: usize = 128;
 pub const FLAG_TIED_EMB: u32 = 1;
 pub const FLAG_QK_NORM: u32 = 2;
 pub const FLAG_FP16_SCALES: u32 = 4;
+/// v3: the layer matrices are Q4.
+pub const FLAG_Q4_LAYERS: u32 = 8;
+/// v3: the tied embedding / LM head is Q4.
+pub const FLAG_Q4_EMBED: u32 = 16;
 
 pub const HT_MASK: u32 = 0x7FFFF; // 2^19 - 1 slots
 pub const HT_ENTRY_BYTES: usize = 16;
@@ -141,15 +155,17 @@ impl Header {
         }
     }
 
-    /// v2 files and v1 files carrying the fp16 flag use fp16 block scales.
+    /// v2+ files and v1 files carrying the fp16 flag use fp16 block scales.
     pub fn fp16_scales(&self) -> bool {
-        self.version == 2 || self.flags & FLAG_FP16_SCALES != 0
+        self.version >= 2 || self.flags & FLAG_FP16_SCALES != 0
     }
-}
 
-/// Bytes of one Q8_0 row of K weights: K int8 + K/32 scales.
-pub fn row_stride(k: usize, fp16: bool) -> usize {
-    k + (k >> if fp16 { 4 } else { 3 })
+    /// Storage types of (embedding / LM head, layer matrices).
+    pub fn weight_types(&self) -> (WType, WType) {
+        let q8 = if self.fp16_scales() { WType::Q8F16 } else { WType::Q8F32 };
+        let pick = |flag: u32| if self.version == 3 && self.flags & flag != 0 { WType::Q4F16 } else { q8 };
+        (pick(FLAG_Q4_EMBED), pick(FLAG_Q4_LAYERS))
+    }
 }
 
 fn align64(x: u64) -> u64 {
@@ -175,11 +191,11 @@ pub struct LayerOffsets {
 }
 
 /// Same pointer walk as `transformer_forward`: 4 f32 norm vectors, then the
-/// 7 Q8_0 matrices, each one starting at the next 64-byte aligned offset.
-fn layer_offsets(base: u64, c: &Config, fp16: bool) -> LayerOffsets {
+/// 7 matrices of type `wt`, each starting at the next 64-byte aligned offset.
+pub fn layer_offsets(base: u64, c: &Config, wt: WType) -> LayerOffsets {
     let (dim, hd, qd, kvd, hid) =
         (c.dim as u64, c.head_dim as u64, c.q_dim as u64, c.kv_dim as u64, c.hidden_dim as u64);
-    let rs = |k: u64| row_stride(k as usize, fp16) as u64;
+    let rs = |k: u64| wt.row_bytes(k as usize) as u64;
     let in_norm = base;
     let q_norm = in_norm + dim * 4;
     let k_norm = q_norm + hd * 4;
@@ -249,7 +265,10 @@ pub struct Model {
     pub data: Bytes,
     pub header: Header,
     pub cfg: Config,
-    pub fp16_scales: bool,
+    /// Storage type of the tied embedding / LM head.
+    pub emb_type: WType,
+    /// Storage type of the layer matrices.
+    pub layer_type: WType,
     pub embed: usize,
     pub layers: Vec<Layer>,
     pub final_norm: Vec<f32>,
@@ -272,12 +291,12 @@ impl Model {
         if b.len() < HEADER_BYTES {
             return err("error: model file is shorter than the 128-byte .asmbin header");
         }
-        if rd_u32(b, 0) != MAGIC || !matches!(rd_u32(b, 4), 1 | 2) {
-            return err("error: not an .asmbin v1/v2 model (bad magic or version)");
+        if rd_u32(b, 0) != MAGIC || !matches!(rd_u32(b, 4), 1..=3) {
+            return err("error: not an .asmbin v1/v2/v3 model (bad magic or version)");
         }
         let h = Header::parse(b);
         check(&h, b)?;
-        let fp16 = h.fp16_scales();
+        let (emb_type, layer_type) = h.weight_types();
 
         let cfg = Config {
             dim: h.dim as usize,
@@ -300,7 +319,7 @@ impl Model {
         };
         let mut layers = Vec::with_capacity(cfg.n_layers);
         for l in 0..cfg.n_layers as u64 {
-            let off = layer_offsets(h.off_layers + l * h.layer_stride, &cfg, fp16);
+            let off = layer_offsets(h.off_layers + l * h.layer_stride, &cfg, layer_type);
             if off.end > b.len() as u64 {
                 return err("error: a tensor in the model header lies outside the file");
             }
@@ -334,7 +353,7 @@ impl Model {
             return err("error: tokenizer tables hold token ids outside the vocabulary");
         }
 
-        Ok(Model { embed: h.off_embed as usize, header: h, cfg, fp16_scales: fp16, layers, final_norm, tok, data })
+        Ok(Model { embed: h.off_embed as usize, header: h, cfg, emb_type, layer_type, layers, final_norm, tok, data })
     }
 
     pub fn bytes(&self) -> &[u8] {
@@ -429,8 +448,11 @@ fn check(h: &Header, b: &[u8]) -> Result<(), ModelError> {
         rope_theta: 0.0,
         eos: [0, 0],
     };
-    let fp16 = h.fp16_scales();
-    if layer_offsets(0, &cfg, fp16).end > h.layer_stride {
+    if h.version == 3 && h.flags & FLAG_FP16_SCALES == 0 {
+        return err("error: .asmbin v3 requires fp16 block scales");
+    }
+    let (emb_type, layer_type) = h.weight_types();
+    if layer_offsets(0, &cfg, layer_type).end > h.layer_stride {
         return err("error: layer_stride is smaller than one layer's tensors");
     }
 
@@ -447,7 +469,7 @@ fn check(h: &Header, b: &[u8]) -> Result<(), ModelError> {
     if h.layer_stride > room / h.n_layers as u64 {
         return err(RANGE);
     }
-    let emb_len = h.vocab_size as u64 * row_stride(h.dim as usize, fp16) as u64;
+    let emb_len = h.vocab_size as u64 * emb_type.row_bytes(h.dim as usize) as u64;
     within(h.off_embed, emb_len, size).ok_or(ModelError(RANGE.into()))?;
     within(h.off_final_norm, dim * 4, size).ok_or(ModelError(RANGE.into()))?;
 

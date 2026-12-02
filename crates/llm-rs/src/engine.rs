@@ -15,9 +15,9 @@
 //! token, so the results are bit-identical to token-by-token processing.
 
 use crate::math::{self, rmsnorm, rmsnorm_inplace, rope_apply, rope_cos_sin, silu_mul, softmax, vec_add};
-use crate::model::{row_stride, Model, ModelError};
+use crate::model::{Model, ModelError};
 use crate::pool::{split, Pool, SyncPtr};
-use crate::q8::{self, Kernel, Mode};
+use crate::q8::{self, Kernel, Mode, WType};
 
 /// Default number of prompt tokens per prefill batch.
 pub const DEFAULT_BATCH: usize = 16;
@@ -173,7 +173,7 @@ impl<'m> Engine<'m> {
         let m = self.m;
         let c = &m.cfg;
         let data = m.bytes();
-        let fp16 = m.fp16_scales;
+        let (et, lt) = (m.emb_type, m.layer_type);
         let n = tokens.len();
         assert!((1..=self.batch).contains(&n), "batch of {n} tokens, engine takes 1..={}", self.batch);
         assert!(pos + n <= self.max_seq, "positions {pos}..{} beyond KV-cache length {}", pos + n, self.max_seq);
@@ -183,11 +183,11 @@ impl<'m> Engine<'m> {
         let half = hd / 2;
 
         // 1. Embedding rows and RoPE cos/sin (shared by every layer)
-        let ers = row_stride(dim, fp16);
+        let ers = et.row_bytes(dim);
         for (i, &t) in tokens.iter().enumerate() {
             assert!((t as usize) < c.vocab_size, "token {t} outside the vocabulary");
             let e = m.embed + t as usize * ers;
-            q8::dequant_row(&data[e..e + ers], dim, fp16, &mut self.b.x[i * dim..(i + 1) * dim]);
+            q8::dequant_row(&data[e..e + ers], dim, et, &mut self.b.x[i * dim..(i + 1) * dim]);
             let (cs, sn) = (&mut self.b.cos[i * half..(i + 1) * half], &mut self.b.sin[i * half..(i + 1) * half]);
             rope_cos_sin(cs, sn, &self.inv_freq, pos + i);
         }
@@ -202,7 +202,7 @@ impl<'m> Engine<'m> {
             }
             let job =
                 MatJob { segs: &[(o.q, qd), (o.k, kvd), (o.v, kvd)], k: dim, x: &b.xb, x_stride: dim, n, out_stride: qkv_dim };
-            matmul(&self.pool, self.kernel, self.mode, data, fp16, &job, &mut b.qkv, &mut b.xq, &mut b.xs);
+            matmul(&self.pool, self.kernel, self.mode, data, lt, &job, &mut b.qkv, &mut b.xq, &mut b.xs);
 
             let layer_base = l * c.n_kv_heads * self.max_seq * hd;
             for i in 0..n {
@@ -230,7 +230,7 @@ impl<'m> Engine<'m> {
 
             let b = &mut self.b;
             let job = MatJob { segs: &[(o.o, dim)], k: qd, x: &b.att_out, x_stride: qd, n, out_stride: dim };
-            matmul(&self.pool, self.kernel, self.mode, data, fp16, &job, &mut b.xb, &mut b.xq, &mut b.xs);
+            matmul(&self.pool, self.kernel, self.mode, data, lt, &job, &mut b.xb, &mut b.xq, &mut b.xs);
             vec_add(&mut b.x[..n * dim], &b.xb[..n * dim]);
 
             for i in 0..n {
@@ -239,14 +239,14 @@ impl<'m> Engine<'m> {
             }
             let job =
                 MatJob { segs: &[(o.gate, hid), (o.up, hid)], k: dim, x: &b.xb, x_stride: dim, n, out_stride: 2 * hid };
-            matmul(&self.pool, self.kernel, self.mode, data, fp16, &job, &mut b.gate_up, &mut b.xq, &mut b.xs);
+            matmul(&self.pool, self.kernel, self.mode, data, lt, &job, &mut b.gate_up, &mut b.xq, &mut b.xs);
             for gu in b.gate_up[..n * 2 * hid].chunks_exact_mut(2 * hid) {
                 let (gate, up) = gu.split_at_mut(hid);
                 silu_mul(gate, up);
             }
             // down_proj reads each token's gate half: stride 2 * hidden_dim
             let job = MatJob { segs: &[(o.down, dim)], k: hid, x: &b.gate_up, x_stride: 2 * hid, n, out_stride: dim };
-            matmul(&self.pool, self.kernel, self.mode, data, fp16, &job, &mut b.xb, &mut b.xq, &mut b.xs);
+            matmul(&self.pool, self.kernel, self.mode, data, lt, &job, &mut b.xb, &mut b.xq, &mut b.xs);
             vec_add(&mut b.x[..n * dim], &b.xb[..n * dim]);
         }
 
@@ -255,7 +255,7 @@ impl<'m> Engine<'m> {
             let last = &mut b.x[(n - 1) * dim..n * dim];
             rmsnorm_inplace(last, &m.final_norm, c.rms_eps);
             let job = MatJob { segs: &[(m.embed, c.vocab_size)], k: dim, x: last, x_stride: dim, n: 1, out_stride: 0 };
-            matmul(&self.pool, self.kernel, self.mode, data, fp16, &job, &mut b.logits, &mut b.xq, &mut b.xs);
+            matmul(&self.pool, self.kernel, self.mode, data, et, &job, &mut b.logits, &mut b.xq, &mut b.xs);
         }
     }
 
@@ -314,7 +314,7 @@ fn matmul(
     kernel: Kernel,
     mode: Mode,
     data: &[u8],
-    fp16: bool,
+    wt: WType,
     job: &MatJob,
     out: &mut [f32],
     xq: &mut [i8],
@@ -331,7 +331,7 @@ fn matmul(
         }
     }
     let (xq, xs) = (&xq[..], &xs[..]);
-    let stride = row_stride(k, fp16);
+    let stride = wt.row_bytes(k);
     let out = SyncPtr(out.as_mut_ptr());
 
     pool.run(&|tid, nt| {
@@ -344,8 +344,8 @@ fn matmul(
                 let row = &data[base..base + stride];
                 for v in 0..n {
                     let val = match mode {
-                        Mode::Int8 => kernel.dot_q8(row, k, fp16, &xq[v * k..][..k], &xs[v * nb..][..nb]),
-                        Mode::Exact => kernel.dot_f32(row, k, fp16, &x[v * x_stride..][..k]),
+                        Mode::Int8 => kernel.dot_q8(row, k, wt, &xq[v * k..][..k], &xs[v * nb..][..nb]),
+                        Mode::Exact => kernel.dot_f32(row, k, wt, &x[v * x_stride..][..k]),
                     };
                     // SAFETY: rows r0..r1 belong to this worker only, and
                     // v * out_stride + r < out.len() (asserted above).

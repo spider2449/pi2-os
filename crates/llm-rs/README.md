@@ -1,7 +1,7 @@
 # llm-rs
 
 [llm.asm](https://github.com/alesha-pro/llm.asm) **phase 01（`01-qwen3-inference/` + `shared/`）的 Rust 改寫**：
-Qwen3（0.6B / 1.7B / 4B 等 tied-embedding 版本）Q8_0 推論引擎。
+Qwen3（0.6B / 1.7B / 4B 等 tied-embedding 版本）Q8_0 推論引擎，另外擴充了 Q4 權重格式（見〈Q4 量化〉）。
 
 - 讀取原專案 `scripts/export_weights.py` 產生的 **同一個 `.asmbin` 檔**（v2 FP16 block scale 與 v1 FP32 block scale 皆自動判別），以 `mmap` 零拷貝載入。
 - 完整 Qwen3 架構：GQA、逐 head QK-Norm、split-half NeoX RoPE、SwiGLU、tied LM head、跨回合保留 KV-cache 的 `--chat`。
@@ -11,7 +11,7 @@ Qwen3（0.6B / 1.7B / 4B 等 tied-embedding 版本）Q8_0 推論引擎。
   - `--exact`：Q8_0 權重 × FP32 activation（`FAST_Q8=0`）。
 - **批次 prefill**：prompt 每 `-b`（預設 16）個 token 一起過每一層，每列權重讀一次就套用到整批；每列內積與逐 token 的計算完全相同，所以結果和一次一個 token **逐位元相同**（有測試）。decode 就是 batch = 1。
 - 常駐 thread pool（spin 後 condvar 休眠，聊天閒置時 0% CPU），矩陣列以 4 列對齊靜態切分：**結果與執行緒數無關、逐位元相同**。
-- 相依：`memmap2`；32-bit ARM Linux 另加 `libc`（偵測 NEON）。
+- 相依：`memmap2`、`serde_json`（只有 `llm-rs-quant` 讀 safetensors header 用到，workspace 原本就有）；32-bit ARM Linux 另加 `libc`（偵測 NEON）。
 
 ## 與 asm 版的差異
 
@@ -64,8 +64,42 @@ target/release/llm-rs -m models/qwen3-0.6b-q8_0.asmbin -p "..." --temp 0.6 --top
 | `--mlock` | 關 | 把模型 mlock 在 RAM（需 root / `CAP_IPC_LOCK`），失敗只警告 |
 | `--dump-logits <path>` | — | 輸出 prefill 後的 FP32 logits |
 | `--print-tokens` | 關 | 在 stderr 印出 `PROMPT_TOKENS:` / `GEN_TOKENS:` |
+| `--ppl <file>` | — | 計算文字檔的 perplexity（不套 template，最多 `-c` 個 token）後結束；用來比較量化品質 |
 
 離開碼：1 用法錯誤、2 模型載入失敗、3 空 prompt。
+
+## Q4 量化（llm-rs 擴充，原版沒有）
+
+decode 受記憶體頻寬限制，每個 token 要把所有權重讀一遍；Q4 讓每個權重從 1.06 byte 降到 0.56 byte。
+
+```sh
+# 從原始 BF16 safetensors 量化（不是從 Q8 再量化）；tokenizer、norm 與預設的 Q8 embedding 從 v2 檔複製
+target/release/llm-rs-quant --from models/qwen3-0.6b-q8_0.asmbin --weights models/qwen3-0.6b-bf16 \
+  --out models/qwen3-0.6b-q4.asmbin            # 加 --embed q4 連 embedding / LM head 也用 Q4
+target/release/llm-rs -m models/qwen3-0.6b-q4.asmbin -p "..."   # 格式自動判別
+```
+
+- **格式**：`.asmbin` v3（版面同 v2；檔頭 flag `8` = 層矩陣 Q4、`16` = embedding Q4）。每 32 個權重一個 fp16 scale，權重是 4-bit 二補數（-8..7），低半位元組是第 j 個、高半位元組是第 j+16 個。原版 asm 與舊版 llm-rs 只認 v1/v2，會拒絕 v3 而不是讀錯。
+- **量化方式**：每個 block 試多個候選 scale（最大值對應到 -8.5..-6 或 6..7.5），每個候選先取整、再用最小平方法重算 scale、轉成 fp16、重新取整，選平方誤差最小的。0.6B 全部層約 7 秒（12 執行緒）。
+- **kernel**：AVX2 與 NEON（`neon-x4`）都有 Q4 版本，載入時把 4-bit 展開成 int8，之後和 Q8 kernel 相同；CPU 沒有 VFPv4 的 ARM 走 scalar。
+- **品質**（Qwen3-0.6B，PC，INT8 activation，1023 token；perplexity 越低越好）：
+
+  | 模型 | 大小 | 英文（`LICENSE-APACHE`） | 中文（根目錄 `README.md`） |
+  |---|---:|---:|---:|
+  | Q8（v2） | 614 MiB | 7.82 | 45.93 |
+  | Q4 層 + Q8 embedding（預設） | 404 MiB | 9.64（+23%） | 53.16（+16%） |
+  | 全 Q4（`--embed q4`） | 329 MiB | 9.96（+27%） | 54.27（+18%） |
+
+  生成的文字仍然通順，但細節會不同（例如中文回答從繁體變成簡體）。0.6B 這種小模型對 4-bit 特別敏感。
+- **Pi 2 實測**（4 執行緒、`--mlock`；decode 為 64 token，prefill 為 204 token、`-b 16`）：
+
+  | 模型 | decode | prefill | `--mlock` 載入 |
+  |---|---:|---:|---:|
+  | Q8（v2） | 1.71 tok/s | 4.28 tok/s | 27.0 秒 |
+  | Q4 層 + Q8 embedding | **2.41 tok/s**（+41%） | 4.17 tok/s | 17.1 秒 |
+  | 全 Q4 | **2.83 tok/s**（+65%） | 4.17 tok/s | 14.5 秒 |
+
+  decode 受頻寬限制，所以跟著位元組數變快；prefill 受運算限制，Q4 要多做展開，不會變快。kbench（K=1024）：4 核讀 DRAM 時 Q4 kernel 1.96 GMAC/s，Q8 1.19 GMAC/s。
 
 ## 在 Raspberry Pi 2（pios，armv7）上跑
 
@@ -101,7 +135,7 @@ llm-rs -m /data/qwen3-0.6b-q8_0.asmbin -p "What is the capital of France?" -n 64
 cargo test -p llm-rs --release
 ```
 
-不需要真實權重：`tests/synthetic.rs` 依 exporter 的版面造出一個小型 `.asmbin`（v1 與 v2），
+不需要真實權重：`tests/synthetic.rs` 依 exporter 的版面造出一個小型 `.asmbin`（v1、v2，以及 Q4 的 v3），
 將引擎輸出與一份 f64 的直譯參考實作比對（`--exact` 模式 logits 最大誤差 < 1e-3、INT8 模式 cosine > 0.999），
 並檢查 1/2/3/5 執行緒結果逐位元相同、AVX2（或 NEON）與 scalar kernel 一致、tokenizer merge 與 chat template、以及壞檔的錯誤訊息。
 
@@ -114,7 +148,10 @@ armv7 版可以用 qemu user-mode 跑同一套測試（例如 WSL 裡的 `qemu-a
 | `src/main.rs` | `01-qwen3-inference/main.asm` | CLI、prefill/decode 迴圈、聊天模式、統計 |
 | `src/model.rs` | `transformer.asm` `model_init` / `model_check` | 檔頭解析、所有邊界檢查、各層 tensor 位移 |
 | `src/engine.rs` | `transformer.asm`、`threads.asm` | forward pass、KV-cache（head-major）、平行 GQA、fused matmul dispatch |
-| `src/q8.rs` | `matmul.asm` | Q8_0 dequant、activation 量化、scalar / AVX2 / NEON kernel |
+| `src/q8.rs` | `matmul.asm` | 權重格式（Q8 / Q4）、dequant、activation 量化、scalar / AVX2 / NEON kernel |
+| `src/quant.rs` | — | 匯出端的 Q4 / Q8 權重量化 |
+| `src/bin/llm-rs-quant.rs` | — | 從 safetensors 寫出 `.asmbin` v3 |
+| `examples/kbench.rs` | — | kernel 微基準 |
 | `src/math.rs` | `math.asm` | RMSNorm、softmax、SiLU、RoPE、argmax |
 | `src/sampler.rs` | `math.asm` `sample_top_p` | 溫度取樣、xorshift64* |
 | `src/tokenizer.rs` | `tokenizer.asm` | BPE、chat template、token bytes |

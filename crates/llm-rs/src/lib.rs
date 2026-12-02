@@ -17,5 +17,6 @@ pub mod math;
 pub mod model;
 pub mod pool;
 pub mod q8;
+pub mod quant;
 pub mod sampler;
 pub mod tokenizer;

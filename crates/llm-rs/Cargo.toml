@@ -14,8 +14,14 @@ path = "src/lib.rs"
 name = "llm-rs"
 path = "src/main.rs"
 
+[[bin]]
+name = "llm-rs-quant"
+path = "src/bin/llm-rs-quant.rs"
+
 [dependencies]
 memmap2 = "0.9"
+# safetensors headers in llm-rs-quant (already a workspace dependency)
+serde_json.workspace = true
 
 # getauxval(AT_HWCAP) for run-time NEON detection on 32-bit ARM.
 [target.'cfg(all(target_arch = "arm", target_os = "linux"))'.dependencies]

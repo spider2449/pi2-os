@@ -36,6 +36,7 @@ Usage: llm-rs -m <model.asmbin> [options]
   --mlock              Pin the model in RAM (mlock; needs root or CAP_IPC_LOCK)
   --dump-logits <path> Dump float32 prefill logits to file
   --print-tokens       Print prompt & generated token IDs to stderr
+  --ppl <file>         Print the perplexity of a text file (raw, up to -c tokens) and exit
 ";
 
 struct Opts {
@@ -51,6 +52,7 @@ struct Opts {
     chat: bool,
     tokens_csv: Option<String>,
     dump_logits: Option<PathBuf>,
+    ppl: Option<PathBuf>,
     print_tokens: bool,
     temp: f32,
     topp: f32,
@@ -78,6 +80,7 @@ fn parse_args() -> Opts {
         chat: false,
         tokens_csv: None,
         dump_logits: None,
+        ppl: None,
         print_tokens: false,
         temp: 0.0,
         topp: 0.95,
@@ -113,6 +116,7 @@ fn parse_args() -> Opts {
             "--seed" => o.seed = num(val()),
             "--dump-logits" => o.dump_logits = Some(val().into()),
             "--print-tokens" => o.print_tokens = true,
+            "--ppl" => o.ppl = Some(val().into()),
             "--exact" => o.mode = Mode::Exact,
             "--mlock" => o.mlock = true,
             "-h" | "--help" => usage(),
@@ -256,6 +260,30 @@ fn parse_csv(s: &str, vocab: usize) -> Vec<u32> {
         .collect()
 }
 
+/// Perplexity of `text` (raw bytes, no chat template): each token predicts
+/// the next; at most `max_seq` tokens are scored. Lower is better; compare
+/// models on the same text, context length and mode.
+fn perplexity(eng: &mut Engine, tok: &Tokenizer, text: &[u8]) {
+    let toks = tok.encode(text, text.len());
+    let n = toks.len().min(eng.max_seq());
+    if n < 2 {
+        eprintln!("error: --ppl text is shorter than 2 tokens");
+        exit(3);
+    }
+    let t = Instant::now();
+    let mut nll = 0f64;
+    for i in 0..n - 1 {
+        eng.forward(toks[i], i, true);
+        let l = eng.logits();
+        let max = l.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+        let lse = max + l.iter().map(|&v| (v as f64 - max).exp()).sum::<f64>().ln();
+        nll += lse - l[toks[i + 1] as usize] as f64;
+    }
+    let ppl = (nll / (n - 1) as f64).exp();
+    println!("ppl {ppl:.4} over {} tokens", n - 1);
+    eprintln!("[llm-rs] ppl: {ppl:.4} over {} tokens ({:.1} s)", n - 1, t.elapsed().as_secs_f64());
+}
+
 fn main() {
     let o = parse_args();
     let Some(path) = o.model.clone() else { usage() };
@@ -293,6 +321,16 @@ fn main() {
         eos: model.cfg.eos,
         chat_pos: 0,
     };
+    eprintln!("[llm-rs] weights: embed {}, layers {}", model.emb_type.name(), model.layer_type.name());
+
+    if let Some(path) = &o.ppl {
+        let text = std::fs::read(path).unwrap_or_else(|e| {
+            eprintln!("error: cannot read {}: {e}", path.display());
+            exit(1)
+        });
+        perplexity(&mut s.eng, &s.tok, &text);
+        return;
+    }
 
     if !o.chat {
         let prompt = match &o.tokens_csv {
