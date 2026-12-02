@@ -1,0 +1,5 @@
+#!/bin/sh
+# llm [llm-rs options] - llm-rs with Pi 2 defaults. Later options override
+# these, e.g. `llm -m /data/llm/other.asmbin -c 1024 -p "..."`.
+# Models live on the data partition; set LLM_MODEL to change the default.
+exec /usr/bin/llm-rs -m "${LLM_MODEL:-/data/llm/qwen3-0.6b-q4-embq8.asmbin}" -t 4 -c 512 --mlock "$@"

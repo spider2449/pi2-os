@@ -216,7 +216,9 @@ impl Xtask {
             .env("PIOS_BUILD_EPOCH", epoch.to_string())
             // --config must follow the subcommand to reach cargo-zigbuild.
             .args(["zigbuild", "--config", &flags])
-            .args(["--release", "--target", TARGET, "-p", "pios", "--features", "mimalloc"]))
+            .args(["--release", "--target", TARGET, "-p", "pios", "--features", "pios/mimalloc"])
+            // llm-rs: standalone tool shipped as /usr/bin/llm-rs; models live in /data/llm.
+            .args(["-p", "llm-rs", "--bin", "llm-rs"]))
     }
 
     fn pios_binary(&self) -> PathBuf {
@@ -339,6 +341,10 @@ impl Xtask {
         if !bin.exists() {
             return Err(format!("{} missing; run 'cargo xtask build'", bin.display()));
         }
+        let llm = bin.with_file_name("llm-rs");
+        if !llm.exists() {
+            return Err(format!("{} missing; run 'cargo xtask build'", llm.display()));
+        }
         let docker_bins: Vec<String> = lock.docker.binaries.iter().map(|b| format!("'{}/docker/{b}'", self.work.display())).collect();
         sh(&format!(
             r#"
@@ -350,12 +356,14 @@ impl Xtask {
             install -m 0755 '{bin}' sbin/pios
             ln -sf pios sbin/init; ln -sf pios sbin/pios-ctl; ln -sf ../../sbin/pios usr/bin/pios-ctl
             install -m 0755 {docker_bins} usr/bin/
+            install -m 0755 '{llm}' usr/bin/llm-rs
             # busybox applet links (apk ran without scripts, so its trigger never
             # created them). Real binaries from other packages take precedence.
             while read -r p; do
               [ -e "$p" ] || [ -L "$p" ] || {{ mkdir -p "$(dirname "$p")"; ln -s /bin/busybox "$p"; }}
             done < '{applets}'
             cp -a '{overlay}/.' "$r/"
+            chmod 0755 usr/bin/llm   # modes are not kept by Windows checkouts
             ln -sf /run/pios/resolv.conf etc/resolv.conf
             ln -sf /proc/self/mounts etc/mtab
             ln -sf /run/pios/shadow etc/shadow   # written by init from [ssh] password_hash
@@ -369,6 +377,7 @@ impl Xtask {
             r = r.display(),
             alpine = self.work.join("alpine-root").display(),
             bin = bin.display(),
+            llm = llm.display(),
             docker_bins = docker_bins.join(" "),
             overlay = self.p("rootfs/overlay"),
             applets = self.p("rootfs/busybox-applets.txt"),
