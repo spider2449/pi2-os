@@ -2,7 +2,7 @@
 #
 # PiOS has no cron daemon and no docker CLI on the board, so the scheduler is a
 # small always-on container (Alpine with curl, jq and Git) that sleeps until the configured
-# weekday and hour (default Sunday 03:00 UTC+8), then, for every repository in
+# weekday and hour (default Sunday 05:00 UTC+8), then, for every repository in
 # REPOS:
 #
 #   1. creates it as a Gitea mirror with the migrate API if it is missing, or
@@ -45,8 +45,8 @@
 #   GITHUB_USERNAME username paired with GITHUB_TOKEN, default x-access-token
 #   MIRROR_INTERVAL Gitea's own mirror interval, default 168h (weekly)
 #   SYNC_WEEKDAY_UTC day of week (0=Sun .. 6=Sat, UTC) to run, default 6
-#   SYNC_HOUR_UTC   hour of day (0-23, UTC) to run, default 19
-#                   (Sat 19:00 UTC = Sun 03:00 UTC+8)
+#   SYNC_HOUR_UTC   hour of day (0-23, UTC) to run, default 21
+#                   (Sat 21:00 UTC = Sun 05:00 UTC+8)
 #   SYNC_ON_START   1 = also run once immediately after start
 #   REPOS           one repository per line:
 #                     <github owner>/<repo> <gitea repo> [private]
@@ -74,7 +74,7 @@ services:
       GITHUB_TOKEN: ${GITHUB_TOKEN:-}
       MIRROR_INTERVAL: ${MIRROR_INTERVAL:-168h}
       SYNC_WEEKDAY_UTC: ${SYNC_WEEKDAY_UTC:-6}
-      SYNC_HOUR_UTC: ${SYNC_HOUR_UTC:-19}
+      SYNC_HOUR_UTC: ${SYNC_HOUR_UTC:-21}
       SYNC_ON_START: ${SYNC_ON_START:-0}
       REPOS: |
         spider2449/rgl spider2449-rgl
