@@ -48,7 +48,7 @@ target/release/llm-rs -m models/qwen3-0.6b-q8_0.asmbin -p "..." --temp 0.6 --top
 | 參數 | 預設 | 說明 |
 |---|---:|---|
 | `-m <path>` | 必填 | `.asmbin` 模型 |
-| `-p <text>` | `Hello!` | 使用者 prompt（UTF-8） |
+| `-p <text>` | `Hello!` | 使用者 prompt（UTF-8；超過 8192 bytes 只取最後 8192） |
 | `-n <int>` | `128` | 最多產生的 token 數（上限 8192） |
 | `-t <int>` | 自動 | 執行緒數，預設 `min(32, max(1, 可用 CPU − 1))`，上限 64 |
 | `-c <int>` | `2048` | KV-cache 長度（0 或超過檔頭上限則用檔頭的 `max_seq_len`） |
@@ -66,7 +66,9 @@ target/release/llm-rs -m models/qwen3-0.6b-q8_0.asmbin -p "..." --temp 0.6 --top
 | `--print-tokens` | 關 | 在 stderr 印出 `PROMPT_TOKENS:` / `GEN_TOKENS:` |
 | `--ppl <file>` | — | 計算文字檔的 perplexity（不套 template，最多 `-c` 個 token）後結束；用來比較量化品質 |
 
-離開碼：1 用法錯誤、2 模型載入失敗、3 空 prompt。
+離開碼：1 用法錯誤、2 模型載入失敗、3 空 prompt。不認得的參數會警告後忽略（asm 是直接忽略）。
+
+**prompt 太長**：context 會先保留 `min(-n, ctx/4)` 個 token 給回覆，prompt 放不下時印出警告，並丟掉使用者文字**開頭**的 token；chat template 的頭尾（`<|im_start|>user`、`<|im_end|>…assistant`）一律保留，所以模型仍會回答，而且看得到文字最後面（通常是問題所在）。`--raw` / `--tokens` 沒有 template，就保留最後的 token。
 
 ## Q4 量化（llm-rs 擴充，原版沒有）
 
@@ -116,6 +118,7 @@ llm-rs -m /data/qwen3-0.6b-q8_0.asmbin -p "What is the capital of France?" -n 64
   - `neon-x4`（NEON + VFPv4，Pi 2 走這個）：每圈 4 個 block、交錯排程；`vmull.s8` + `vmlal.s8` 先在 int16 累加兩個乘積（2 × 127² < 32767），4 個 block 的整數和共用一次 `vcvt` 與 `vmla`；fp16 scale 在迴圈裡用 `vcvt.f32.f16` 轉換。
   - `neon-x1`：有 NEON 但沒有 VFPv4 且模型是 fp16 scale 時的備援（每次 1 個 block，scale 在 Rust 端換算）。
   - 都沒有就走 scalar。`--exact` 模式一律 scalar。
+  - attention 的 f32 dot / axpy：LLVM 不會把 armv7 的 f32 迴圈向量化成 NEON（NEON 不完全符合 IEEE），所以另寫 NEON kernel；同一個 KV head 的 query head 一起算，K/V 只讀一次。Pi 2 上 ~750 token context 時 decode 1.41 → 1.89 tok/s、731 token prefill 245 → 190 秒，產生的 token 不變。
 - **kernel 微基準**：`examples/kbench.rs` 比較所有可用 kernel 在 L1 / L2 / DRAM 工作集、單核與多核下的 GMAC/s，並先驗證結果與 scalar 一致：`cargo run --release -p llm-rs --example kbench -- 1024 4`（交叉編譯時加 `--target armv7-unknown-linux-musleabihf --example kbench`，再把 binary 複製到 Pi 執行）。
 - **`--mlock`**：每個 token 都要把模型整份讀過；一旦被擠出 page cache 就得從 SD 卡重讀（每 token 數十秒）。`--mlock` 把整份 mmap 鎖在 RAM，失敗時（權限或 `ulimit -l` 不足）只警告並繼續。不論有沒有 `--mlock`，載入時都會 `madvise(MADV_WILLNEED)` 預讀。
 - **記憶體**：模型 614 MB（v2）；KV-cache = `2 × n_layers × ctx × kv_dim × 4` B，0.6B 在 `-c 256` 為 59 MB、`-c 512` 為 117 MB、`-c 2048` 為 470 MB。1 GB 的 Pi 2 請用 `-c 512` 以下。

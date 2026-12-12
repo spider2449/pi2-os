@@ -234,6 +234,33 @@ impl Kernel {
     pub fn dot_f32(&self, row: &[u8], k: usize, wt: WType, x: &[f32]) -> f32 {
         dot_f32_scalar(row, k, wt, x)
     }
+
+    /// `sum(a[i] * b[i])` over f32 vectors (attention scores). LLVM does
+    /// not vectorise f32 loops for armv7 NEON (it is not IEEE exact), so
+    /// there the scalar loop runs on VFP; lengths that are a multiple of 16
+    /// use a NEON kernel instead (denormals flush to zero). Elsewhere this
+    /// is [`math::dot`](crate::math::dot).
+    #[inline]
+    pub fn fdot(&self, a: &[f32], b: &[f32]) -> f32 {
+        #[cfg(target_arch = "arm")]
+        if self.neon && a.len() % 16 == 0 && a.len() == b.len() && !a.is_empty() {
+            // SAFETY: NEON checked in `detect`; lengths checked above.
+            return unsafe { neon::fdot(a, b) };
+        }
+        crate::math::dot(a, b)
+    }
+
+    /// `dst += alpha * src` (attention values); NEON for lengths that are a
+    /// multiple of 8, as [`Kernel::fdot`].
+    #[inline]
+    pub fn faxpy(&self, dst: &mut [f32], src: &[f32], alpha: f32) {
+        #[cfg(target_arch = "arm")]
+        if self.neon && dst.len() % 8 == 0 && dst.len() == src.len() && !dst.is_empty() {
+            // SAFETY: NEON checked in `detect`; lengths checked above.
+            return unsafe { neon::faxpy(dst, src, alpha) };
+        }
+        crate::math::saxpy(dst, src, alpha)
+    }
 }
 
 /// Every kernel set this CPU can run, by name (tests and `kbench`). On ARM,
@@ -565,6 +592,77 @@ pub(crate) mod neon {
         acc + tail(row, k, wt, xq, xs, n4 * 4)
     }
 
+    /// f32 dot product, 16 per iteration into 4 accumulators.
+    ///
+    /// # Safety
+    /// The CPU must support NEON; `a.len() == b.len()`, a non-zero multiple of 16.
+    pub unsafe fn fdot(a: &[f32], b: &[f32]) -> f32 {
+        assert!(a.len() == b.len() && a.len() % 16 == 0 && !a.is_empty());
+        let bits: u32;
+        asm!(
+            ".fpu neon",
+            "vmov.i32 q4, #0",
+            "vmov.i32 q5, #0",
+            "vmov.i32 q6, #0",
+            "vmov.i32 q7, #0",
+            "2:",
+            "vld1.32 {{d0-d3}}, [{a}]!",
+            "vld1.32 {{d4-d7}}, [{b}]!",
+            "vmla.f32 q4, q0, q2",
+            "vmla.f32 q5, q1, q3",
+            "vld1.32 {{d0-d3}}, [{a}]!",
+            "vld1.32 {{d4-d7}}, [{b}]!",
+            "vmla.f32 q6, q0, q2",
+            "vmla.f32 q7, q1, q3",
+            "subs {n}, {n}, #1",
+            "bne 2b",
+            "vadd.f32 q4, q4, q5",
+            "vadd.f32 q6, q6, q7",
+            "vadd.f32 q4, q4, q6",
+            "vadd.f32 d8, d8, d9",
+            "vpadd.f32 d8, d8, d8",
+            "vmov {bits}, s16",
+            a = inout(reg) a.as_ptr() => _,
+            b = inout(reg) b.as_ptr() => _,
+            n = inout(reg) a.len() / 16 => _,
+            bits = lateout(reg) bits,
+            out("d0") _, out("d1") _, out("d2") _, out("d3") _,
+            out("d4") _, out("d5") _, out("d6") _, out("d7") _,
+            out("d8") _, out("d9") _, out("d10") _, out("d11") _,
+            out("d12") _, out("d13") _, out("d14") _, out("d15") _,
+            options(nostack, readonly),
+        );
+        f32::from_bits(bits)
+    }
+
+    /// `dst += alpha * src`, 8 per iteration.
+    ///
+    /// # Safety
+    /// The CPU must support NEON; `dst.len() == src.len()`, a non-zero multiple of 8.
+    pub unsafe fn faxpy(dst: &mut [f32], src: &[f32], alpha: f32) {
+        assert!(dst.len() == src.len() && dst.len() % 8 == 0 && !dst.is_empty());
+        asm!(
+            ".fpu neon",
+            "vdup.32 q2, {alpha}",
+            "2:",
+            "vld1.32 {{d0-d3}}, [{s}]!",
+            "vld1.32 {{d8-d11}}, [{d}]",
+            "vmla.f32 q4, q0, q2",
+            "vmla.f32 q5, q1, q2",
+            "vst1.32 {{d8-d11}}, [{d}]!",
+            "subs {n}, {n}, #1",
+            "bne 2b",
+            alpha = in(reg) alpha.to_bits(),
+            s = inout(reg) src.as_ptr() => _,
+            d = inout(reg) dst.as_mut_ptr() => _,
+            n = inout(reg) dst.len() / 8 => _,
+            out("d0") _, out("d1") _, out("d2") _, out("d3") _,
+            out("d4") _, out("d5") _,
+            out("d8") _, out("d9") _, out("d10") _, out("d11") _,
+            options(nostack),
+        );
+    }
+
     /// Single-block Q8 kernel, used when fp16 scales meet a NEON core
     /// without VFPv4. Per block: four `vmull.s8`, `vpaddl`/`vpadal` into
     /// four int32 lanes, `vcvt` to f32 and one `vmla` with the block's
@@ -695,6 +793,24 @@ mod tests {
                 let want_f: f64 = (0..k).map(|i| w[i] as f64 * x[i] as f64).sum();
                 let got_f = Kernel::detect().dot_f32(&r, k, wt, &x) as f64;
                 assert!((got_f - want_f).abs() < 1e-5 * want_f.abs().max(1.0), "exact k={k} {wt:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn f32_kernels_match_scalar() {
+        for &n in &[8usize, 16, 24, 128, 136, 1024] {
+            let a: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.37).sin()).collect();
+            let b: Vec<f32> = (0..n).map(|i| ((i as f32) * 0.11).cos() * 2.0).collect();
+            let want: f64 = a.iter().zip(&b).map(|(&x, &y)| x as f64 * y as f64).sum();
+            for (name, kern) in variants() {
+                let got = kern.fdot(&a, &b) as f64;
+                assert!((got - want).abs() < 1e-5 * want.abs().max(1.0), "{name} fdot n={n}");
+                let mut d = b.clone();
+                kern.faxpy(&mut d, &a, -0.75);
+                for i in 0..n {
+                    assert_eq!(d[i], b[i] + -0.75 * a[i], "{name} faxpy n={n} i={i}");
+                }
             }
         }
     }

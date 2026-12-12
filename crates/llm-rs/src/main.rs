@@ -11,9 +11,13 @@ use llm_rs::model::{Model, TOK_IM_END, TOK_NL};
 use llm_rs::pool::{default_threads, MAX_THREADS};
 use llm_rs::q8::{Kernel, Mode};
 use llm_rs::sampler::Sampler;
-use llm_rs::tokenizer::Tokenizer;
+use llm_rs::tokenizer::{tail_str, Prompt, Tokenizer};
 
+/// `--tokens` limit.
 const MAX_PROMPT_TOKENS: usize = 8192;
+/// Prompt text limit in bytes (its last bytes are kept); encoding is
+/// quadratic in the length and the context is far shorter anyway.
+const MAX_PROMPT_BYTES: usize = 8192;
 const MAX_GEN_TOKENS: usize = 8192;
 
 const USAGE: &str = "\
@@ -120,7 +124,8 @@ fn parse_args() -> Opts {
             "--exact" => o.mode = Mode::Exact,
             "--mlock" => o.mlock = true,
             "-h" | "--help" => usage(),
-            _ => {} // the asm ignores unknown arguments too
+            // The asm ignores unknown arguments; keep going, but say so.
+            _ => eprintln!("warning: unknown argument ignored: {a}"),
         }
     }
     o
@@ -145,16 +150,41 @@ impl Session<'_> {
         self.sampler.pick(self.eng.logits(), &mut self.probs)
     }
 
+    /// Encodes `text` (its last [`MAX_PROMPT_BYTES`]) per `--raw` / `--think`.
+    fn prompt(&self, o: &Opts, text: &str) -> Prompt {
+        let kept = tail_str(text, MAX_PROMPT_BYTES);
+        if kept.len() < text.len() {
+            eprintln!(
+                "warning: prompt is {} bytes, only its last {} are used (limit {MAX_PROMPT_BYTES})",
+                text.len(),
+                kept.len()
+            );
+        }
+        self.tok.chat_prompt(kept, o.raw, o.think)
+    }
+
     /// Prefill from `chat_pos`, then stream decode (asm: `run_tokens`).
-    fn run_tokens(&mut self, o: &Opts, prompt: &[u32]) {
+    fn run_tokens(&mut self, o: &Opts, prompt: &Prompt) {
         let max_seq = self.eng.max_seq();
-        if o.chat && self.chat_pos > 0 && self.chat_pos + prompt.len() + 64 >= max_seq {
+        // Context kept free for the reply: -n tokens, at most a quarter of it.
+        let reserve = o.max_tok.min(max_seq / 4);
+        if o.chat && self.chat_pos > 0 && self.chat_pos + prompt.len() + reserve > max_seq {
             self.chat_pos = 0;
             eprintln!("[chat] context full, resetting KV-cache");
         }
-        // Prompt tokens must fit after chat_pos (the asm caps at max_seq only).
-        let room = max_seq - self.chat_pos;
-        let prompt = &prompt[..prompt.len().min(room)];
+        // After a reset (or on the first turn) chat_pos is 0 and reserve <=
+        // max_seq / 4; otherwise the prompt and reserve fit after chat_pos.
+        let limit = (max_seq - self.chat_pos).saturating_sub(reserve).max(1);
+        let (prompt, dropped) = prompt.fit(limit);
+        if dropped > 0 {
+            eprintln!(
+                "warning: prompt is {} tokens, only {} fit in the context ({max_seq}, {reserve} kept for the reply): \
+                 dropped the first {dropped} tokens of the text (raise -c or shorten it)",
+                prompt.len() + dropped,
+                prompt.len()
+            );
+        }
+        let prompt = &prompt[..];
         if o.print_tokens {
             csv_line("PROMPT_TOKENS:", prompt);
         }
@@ -182,6 +212,8 @@ impl Session<'_> {
         let t1 = Instant::now();
         let mut gen = Vec::new();
         let mut unfed = false;
+        // Forward passes timed by `decode` (the first token comes from prefill).
+        let mut passes = 0usize;
         let stdout = io::stdout();
         let mut out = stdout.lock();
         while gen.len() < o.max_tok && !self.eos.contains(&next) {
@@ -196,6 +228,7 @@ impl Session<'_> {
                 break;
             }
             self.eng.forward(next, pos, true);
+            passes += 1;
             pos += 1;
             next = self.pick();
         }
@@ -210,7 +243,7 @@ impl Session<'_> {
                 self.eng.forward(next, pos, false);
                 pos += 1;
             }
-            if !o.raw && pos + 2 < max_seq {
+            if !o.raw && pos + 2 <= max_seq {
                 self.eng.forward(TOK_IM_END, pos, false);
                 self.eng.forward(TOK_NL, pos + 1, false);
                 pos += 2;
@@ -223,7 +256,7 @@ impl Session<'_> {
         }
 
         let ms = |d: std::time::Duration| d.as_secs_f64() * 1e3;
-        let rate = |n: usize, d: std::time::Duration| n as f64 / d.as_secs_f64().max(1e-9);
+        let rate = |n: usize, d: std::time::Duration| if n == 0 { 0.0 } else { n as f64 / d.as_secs_f64().max(1e-9) };
         eprintln!(
             "[llm-rs] prefill: {} tok in {:.2} ms ({:.2} tok/s, batch={})",
             prompt.len(),
@@ -231,8 +264,6 @@ impl Session<'_> {
             rate(prompt.len(), prefill),
             self.eng.batch()
         );
-        // n generated tokens took n - 1 decode forward passes
-        let passes = if gen.len() > 1 { gen.len() - 1 } else { gen.len() };
         let tail = if o.chat { format!(") ctx={pos}/{max_seq}") } else { ")".to_string() };
         eprintln!(
             "[llm-rs] decode : {} tok in {:.2} ms ({:.2} tok/s, threads={}, kernel={}{tail}",
@@ -334,8 +365,8 @@ fn main() {
 
     if !o.chat {
         let prompt = match &o.tokens_csv {
-            Some(csv) => parse_csv(csv, model.cfg.vocab_size),
-            None => s.tok.chat_prompt(&o.prompt, MAX_PROMPT_TOKENS, o.raw, o.think),
+            Some(csv) => Prompt::raw(parse_csv(csv, model.cfg.vocab_size)),
+            None => s.prompt(&o, &o.prompt),
         };
         if prompt.is_empty() {
             eprintln!("error: empty prompt");
@@ -349,7 +380,7 @@ fn main() {
     eprintln!("Interactive Multi-Turn Chat (/clear, /think, /nothink, /quit)");
     let mut o = o;
     if o.has_prompt {
-        let p = s.tok.chat_prompt(&o.prompt, MAX_PROMPT_TOKENS, o.raw, o.think);
+        let p = s.prompt(&o, &o.prompt);
         if !p.is_empty() {
             s.run_tokens(&o, &p);
         }
@@ -380,7 +411,7 @@ fn main() {
                 eprintln!("[mode] think=0");
             }
             text => {
-                let p = s.tok.chat_prompt(text, MAX_PROMPT_TOKENS, o.raw, o.think);
+                let p = s.prompt(&o, text);
                 if !p.is_empty() {
                     s.run_tokens(&o, &p);
                 }

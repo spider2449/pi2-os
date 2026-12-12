@@ -104,9 +104,14 @@ impl<'m> Engine<'m> {
             .n_layers
             .checked_mul(max_seq)
             .and_then(|v| v.checked_mul(c.kv_dim))
-            .filter(|&v| v.checked_mul(4).is_some())
+            // A Vec holds at most isize::MAX bytes (2 GiB on 32-bit ARM).
+            .filter(|&v| v <= isize::MAX as usize / 4)
             .ok_or_else(too_big)?;
-        let scr = batch.checked_mul(c.n_heads).and_then(|v| v.checked_mul(max_seq)).ok_or_else(too_big)?;
+        let scr = batch
+            .checked_mul(c.n_heads)
+            .and_then(|v| v.checked_mul(max_seq))
+            .filter(|&v| v <= isize::MAX as usize / 4)
+            .ok_or_else(too_big)?;
         let max_k = c.dim.max(c.hidden_dim).max(c.q_dim);
         let half = c.head_dim / 2;
         let b = Bufs {
@@ -260,44 +265,62 @@ impl<'m> Engine<'m> {
     }
 
     /// GQA attention for every (token, query head) pair; token `i` of the
-    /// batch covers positions `0..=pos + i`. Pairs are split across the
-    /// pool. Query head `h` reads KV head `h / (n_heads / n_kv_heads)`.
+    /// batch covers positions `0..=pos + i`. Query head `h` reads KV head
+    /// `h / (n_heads / n_kv_heads)`. Work is split by (token, KV head): the
+    /// query heads sharing a KV head are done together, so each K/V row is
+    /// read once per group instead of once per query head. The dot products
+    /// and value sums use [`Kernel::fdot`] / [`Kernel::faxpy`] (NEON on
+    /// armv7, where attention dominates decode at long context). Each head's
+    /// result does not depend on the batch or thread split.
     fn attention(&mut self, l: usize, pos: usize, n: usize) {
         let c = &self.m.cfg;
-        let (hd, max_seq, n_heads) = (c.head_dim, self.max_seq, c.n_heads);
+        let (hd, max_seq, n_heads, n_kv) = (c.head_dim, self.max_seq, c.n_heads, c.n_kv_heads);
         let qkv_dim = c.q_dim + 2 * c.kv_dim;
         let q_dim = c.q_dim;
-        let group = c.n_heads / c.n_kv_heads;
+        let group = n_heads / n_kv;
         let scale = 1.0 / (hd as f32).sqrt();
         let b = &mut self.b;
         let qkv = &b.qkv[..];
-        let layer_base = l * c.n_kv_heads * max_seq * hd;
+        let layer_base = l * n_kv * max_seq * hd;
         let (kc, vc) = (&b.k_cache[..], &b.v_cache[..]);
         let out = SyncPtr(b.att_out.as_mut_ptr());
         let scr = SyncPtr(b.att_scr.as_mut_ptr());
+        let kernel = self.kernel;
 
         self.pool.run(&|tid, nt| {
-            let (j0, j1) = split(n * n_heads, tid, nt, 1);
+            let (j0, j1) = split(n * n_kv, tid, nt, 1);
             for j in j0..j1 {
-                let (i, h) = (j / n_heads, j % n_heads);
+                let (i, kh) = (j / n_kv, j % n_kv);
                 let len = pos + i + 1;
-                // SAFETY: pair j owns att_out[i*q_dim + h*hd..][..hd] and
-                // att_scr[j*max_seq..][..len]; workers get disjoint j ranges.
+                let h0 = kh * group;
+                // SAFETY: pair (i, kh) owns query heads h0..h0 + group of
+                // token i: att_out[i*q_dim + h0*hd..][..group*hd] and their
+                // score rows att_scr[(i*n_heads + h0)*max_seq..][..group*max_seq]
+                // (inside the batch*n_heads*max_seq buffer); workers get
+                // disjoint j ranges.
                 let (out, s) = unsafe {
                     (
-                        std::slice::from_raw_parts_mut(out.get().add(i * q_dim + h * hd), hd),
-                        std::slice::from_raw_parts_mut(scr.get().add(j * max_seq), len),
+                        std::slice::from_raw_parts_mut(out.get().add(i * q_dim + h0 * hd), group * hd),
+                        std::slice::from_raw_parts_mut(scr.get().add((i * n_heads + h0) * max_seq), group * max_seq),
                     )
                 };
-                let qh = &qkv[i * qkv_dim + h * hd..][..hd];
-                let base = layer_base + (h / group) * max_seq * hd;
-                for (t, st) in s.iter_mut().enumerate() {
-                    *st = math::dot(qh, &kc[base + t * hd..][..hd]) * scale;
+                let q = &qkv[i * qkv_dim + h0 * hd..][..group * hd];
+                let base = layer_base + kh * max_seq * hd;
+                for t in 0..len {
+                    let k = &kc[base + t * hd..][..hd];
+                    for (g, qh) in q.chunks_exact(hd).enumerate() {
+                        s[g * max_seq + t] = kernel.fdot(qh, k) * scale;
+                    }
                 }
-                softmax(s);
+                for g in 0..group {
+                    softmax(&mut s[g * max_seq..][..len]);
+                }
                 out.fill(0.0);
-                for (t, &p) in s.iter().enumerate() {
-                    math::saxpy(out, &vc[base + t * hd..][..hd], p);
+                for t in 0..len {
+                    let v = &vc[base + t * hd..][..hd];
+                    for (g, oh) in out.chunks_exact_mut(hd).enumerate() {
+                        kernel.faxpy(oh, v, s[g * max_seq + t]);
+                    }
                 }
             }
         });

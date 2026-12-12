@@ -11,7 +11,7 @@ use llm_rs::f16::{f16_to_f32, f32_to_f16};
 use llm_rs::model::{Bytes, Model};
 use llm_rs::q8::{dequant_row, variants, Kernel, Mode, WType};
 use llm_rs::quant::quantize_row;
-use llm_rs::tokenizer::Tokenizer;
+use llm_rs::tokenizer::{Prompt, Tokenizer};
 
 const VOCAB: usize = 151_680; // must exceed the Qwen3 special token ids
 const DIM: usize = 64;
@@ -439,10 +439,14 @@ fn tokenizer_merges_and_chat_template() {
     assert_eq!(t.encode(b"xyz", 2), vec![b'x' as u32, b'y' as u32]);
     assert_eq!(t.decode(&t.encode(b"abcabcc", 100)), b"abcabcc");
 
-    let p = t.chat_prompt("ab", 100, false, false);
+    let (p, dropped) = t.chat_prompt("ab", false, false).fit(usize::MAX);
     assert_eq!(p, vec![151644, 872, 198, 300, 151645, 198, 151644, 77091, 198, 151667, 271, 151668, 271]);
-    assert_eq!(t.chat_prompt("ab", 100, false, true).len(), 9);
-    assert_eq!(t.chat_prompt("ab", 100, true, false), vec![300]);
+    assert_eq!(dropped, 0);
+    assert_eq!(t.chat_prompt("ab", false, true).len(), 9);
+    assert_eq!(t.chat_prompt("ab", true, false), Prompt::raw(vec![300]));
+    // Too long for the context: the text is cut, the template stays.
+    let (p, dropped) = t.chat_prompt("ccab", false, true).fit(9);
+    assert_eq!((p, dropped), (vec![151644, 872, 198, 300, 151645, 198, 151644, 77091, 198], 1));
 }
 
 #[test]

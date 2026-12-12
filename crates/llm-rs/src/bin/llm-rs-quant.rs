@@ -18,7 +18,9 @@ use std::time::Instant;
 
 use memmap2::Mmap;
 
-use llm_rs::model::{layer_offsets, Model, FLAG_Q4_EMBED, FLAG_Q4_LAYERS, HEADER_BYTES};
+use llm_rs::model::{
+    layer_offsets, Model, FLAG_FP16_SCALES, FLAG_Q4_EMBED, FLAG_Q4_LAYERS, HEADER_BYTES, TOK_B2T_BYTES, TOK_HT_BYTES,
+};
 use llm_rs::q8::WType;
 use llm_rs::quant::quantize_row;
 
@@ -252,9 +254,20 @@ fn main() {
     let mut o = Out { w: BufWriter::with_capacity(8 << 20, file), pos: 0 };
     o.write(&[0u8; HEADER_BYTES]);
 
-    // Tokenizer section: copied verbatim (its internal offsets are relative).
+    // Tokenizer section: copied verbatim (its internal offsets are relative),
+    // up to the end of its last table, wherever the section sits in the file.
     let off_tok = o.pad64();
-    o.write(&sb[h.off_tokenizer as usize..h.off_embed as usize]);
+    let t = &src.tok;
+    let tok_end = [
+        t.b2t + TOK_B2T_BYTES as usize,
+        t.offsets + (c.vocab_size + 1) * 4,
+        t.bytes + t.bytes_len,
+        t.ht + TOK_HT_BYTES as usize,
+    ]
+    .into_iter()
+    .max()
+    .unwrap();
+    o.write(&sb[h.off_tokenizer as usize..tok_end]);
 
     // Tied embedding / LM head
     let off_embed = o.pad64();
@@ -315,7 +328,8 @@ fn main() {
     let put32 = |hdr: &mut Vec<u8>, at: usize, v: u32| hdr[at..at + 4].copy_from_slice(&v.to_le_bytes());
     let put64 = |hdr: &mut Vec<u8>, at: usize, v: u64| hdr[at..at + 8].copy_from_slice(&v.to_le_bytes());
     put32(&mut hdr, 4, 3);
-    let flags = h.flags | FLAG_Q4_LAYERS | if embed == WType::Q4F16 { FLAG_Q4_EMBED } else { 0 };
+    // v2 implies fp16 scales by its version alone; v3 must say so in flags.
+    let flags = h.flags | FLAG_FP16_SCALES | FLAG_Q4_LAYERS | if embed == WType::Q4F16 { FLAG_Q4_EMBED } else { 0 };
     put32(&mut hdr, 60, flags);
     for (at, v) in [(64, off_tok), (72, off_embed), (80, off_layers), (88, stride), (96, off_final), (104, size), (112, 0)] {
         put64(&mut hdr, at, v);

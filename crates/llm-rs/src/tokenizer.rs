@@ -101,18 +101,18 @@ impl<'a> Tokenizer<'a> {
 
     /// Prompt tokens, wrapped in the Qwen3 chat template unless `raw`:
     /// `<|im_start|>user\n{prompt}<|im_end|>\n<|im_start|>assistant\n`, plus
-    /// an empty `<think>\n\n</think>\n\n` block when `think` is off.
-    pub fn chat_prompt(&self, prompt: &str, max: usize, raw: bool, think: bool) -> Vec<u32> {
+    /// an empty `<think>\n\n</think>\n\n` block when `think` is off. The
+    /// whole text is encoded; cap it beforehand (see [`tail_str`]).
+    pub fn chat_prompt(&self, prompt: &str, raw: bool, think: bool) -> Prompt {
+        let body = self.encode(prompt.as_bytes(), prompt.len());
         if raw {
-            return self.encode(prompt.as_bytes(), max);
+            return Prompt::raw(body);
         }
-        let mut out = vec![TOK_IM_START, TOK_USER, TOK_NL];
-        out.extend(self.encode(prompt.as_bytes(), max.saturating_sub(16)));
-        out.extend([TOK_IM_END, TOK_NL, TOK_IM_START, TOK_ASSISTANT, TOK_NL]);
+        let mut tail = vec![TOK_IM_END, TOK_NL, TOK_IM_START, TOK_ASSISTANT, TOK_NL];
         if !think {
-            out.extend([TOK_THINK_START, TOK_NL2, TOK_THINK_END, TOK_NL2]);
+            tail.extend([TOK_THINK_START, TOK_NL2, TOK_THINK_END, TOK_NL2]);
         }
-        out
+        Prompt { head: vec![TOK_IM_START, TOK_USER, TOK_NL], body, tail }
     }
 
     /// Raw UTF-8 bytes of a token (a token may hold part of a character).
@@ -128,5 +128,82 @@ impl<'a> Tokenizer<'a> {
 
     pub fn decode(&self, ids: &[u32]) -> Vec<u8> {
         ids.iter().flat_map(|&t| self.token_bytes(t).iter().copied()).collect()
+    }
+}
+
+/// A prompt as template head, the user's text and template tail, so it can
+/// be shortened without cutting the template.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Prompt {
+    pub head: Vec<u32>,
+    pub body: Vec<u32>,
+    pub tail: Vec<u32>,
+}
+
+impl Prompt {
+    /// Tokens with no template around them (`--raw`, `--tokens`).
+    pub fn raw(body: Vec<u32>) -> Prompt {
+        Prompt { body, ..Prompt::default() }
+    }
+
+    pub fn len(&self) -> usize {
+        self.head.len() + self.body.len() + self.tail.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The tokens, at most `limit` of them: head and tail stay whole and the
+    /// start of the body is dropped, keeping the end of the text (nearest
+    /// the reply). Only when even the template does not fit is the whole
+    /// sequence cut to its last `limit` tokens. Returns the tokens and how
+    /// many were dropped.
+    pub fn fit(&self, limit: usize) -> (Vec<u32>, usize) {
+        let all: Vec<u32> = self.head.iter().chain(&self.body).chain(&self.tail).copied().collect();
+        let drop = all.len().saturating_sub(limit);
+        if drop == 0 {
+            return (all, 0);
+        }
+        if drop <= self.body.len() {
+            let mut out = self.head.clone();
+            out.extend(&self.body[drop..]);
+            out.extend(&self.tail);
+            return (out, drop);
+        }
+        (all[drop..].to_vec(), drop)
+    }
+}
+
+/// The last at most `max` bytes of `s`, starting on a character boundary.
+pub fn tail_str(s: &str, max: usize) -> &str {
+    let mut i = s.len().saturating_sub(max);
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    &s[i..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fit_keeps_the_template() {
+        let p = Prompt { head: vec![1, 2], body: vec![10, 11, 12, 13], tail: vec![3] };
+        assert_eq!(p.fit(7), (vec![1, 2, 10, 11, 12, 13, 3], 0));
+        assert_eq!(p.fit(5), (vec![1, 2, 12, 13, 3], 2));
+        assert_eq!(p.fit(3), (vec![1, 2, 3], 4));
+        assert_eq!(p.fit(2), (vec![13, 3], 5));
+        assert_eq!(Prompt::raw(vec![5, 6, 7]).fit(2), (vec![6, 7], 1));
+    }
+
+    #[test]
+    fn tail_str_on_char_boundary() {
+        assert_eq!(tail_str("hello", 3), "llo");
+        assert_eq!(tail_str("hi", 10), "hi");
+        // "é" is 2 bytes: a cut inside it moves past it.
+        assert_eq!(tail_str("aébc", 3), "bc");
+        assert_eq!(tail_str("aébc", 4), "ébc");
     }
 }
